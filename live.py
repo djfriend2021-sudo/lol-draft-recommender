@@ -527,7 +527,7 @@ def run_gui(m, demo):
         state["key"] = None                     # 다시 계산
 
     fit_btn.bind("<Button-1>", toggle_fit)
-    mastery = {}                                # 챔피언 -> 숙련도 점수 (롤 클라이언트에서)
+    mastery = dict(m.my_mastery)                # 챔피언 -> 숙련도 점수 (롤 클라이언트에서, 없으면 my_mastery.json)
     MINE_POINTS = 10000
 
     COLS = (36, 196, 190, 180, 200)   # 순위, 챔피언, 예상 승률, 카운터 당하면, 기여 (픽셀)
@@ -629,7 +629,7 @@ def run_gui(m, demo):
             sub += f" · 숙련 {pts / 10000:.1f}만" if pts >= 10000 else f" · 숙련 {pts:,}"
         w["gm"].configure(text=sub)
         rare = r.get("share", 1) < 0.2
-        w["tg"].configure(text=f"비주류 {r['share'] * 100:.0f}%" if rare else "")
+        w["tg"].configure(text=f"장인 픽 {r['share'] * 100:.0f}%" if rare else "")
         col_ = BLUE if r["win"] >= ref + 0.01 else RED if r["win"] <= ref - 0.01 else TEXT
         delta = r.get("delta")
         w["win"].configure(text=f"{r['win'] * 100:.1f}%" + (f"  {delta * 100:+.1f}" if delta is not None else ""),
@@ -786,6 +786,7 @@ def run_gui(m, demo):
             r["no_open"] = not open_enemy
             if not open_enemy:
                 r["worst_by"] = None
+        rows = [r for r in rows if m.keep(r, mastery)]   # 비주류 라인 픽은 내가 해 본 챔피언만
         if mine_var.get() and mastery:
             rows = [r for r in rows if mastery.get(r["champ"], 0) >= MINE_POINTS]
         rows = rows[:9 if my_champ else 10]       # 내 픽 줄이 보이면 한 줄 줄임
@@ -857,7 +858,7 @@ def run_gui(m, demo):
                 else:
                     s, st = client.get("/lol-champ-select/v1/session")
                 last["session"], last["status"] = s, st
-                if st != "롤 클라이언트를 못 찾았어요 (꺼져 있으면 수동 모드로 쓰세요)" and not mastery and not demo \
+                if st != "롤 클라이언트를 못 찾았어요 (꺼져 있으면 수동 모드로 쓰세요)" and not last.get("mastery_client") and not demo \
                         and time.time() - last.get("mastery_try", 0) > 60:
                     last["mastery_try"] = time.time()
                     for path in ("/lol-champion-mastery/v1/local-player/champion-mastery",):
@@ -866,6 +867,8 @@ def run_gui(m, demo):
                             for e in data:
                                 if e.get("championId"):
                                     mastery[int(e["championId"])] = int(e.get("championPoints", 0))
+                            last["mastery_client"] = True
+                            state["key"] = None         # 숙련도가 바뀌었으니 다시 계산
                             break
                 if s is None and not st.startswith("픽창 대기"):
                     time.sleep(4)                 # 클라이언트가 꺼져 있으면 5초마다만 찾기
@@ -947,7 +950,7 @@ def run_console(m, demo):
         if key != prev:
             prev = key
             enemies = m.assign_roles(enemy_ids[:5], [None] * 5)
-            rows = m.recommend(my_role, allies, enemies, bans)
+            rows = [r for r in m.recommend(my_role, allies, enemies, bans, top=None) if m.keep(r)][:10]
             print(f"\n[{ROLE_KO[my_role]} 추천] 상대: {', '.join(m.names[c] for c in enemy_ids) or '없음'}")
             for r in fmt_rows(m, rows):
                 print("  {:>2}  {:<10} {:>7} {:<18} {:>7}판  {}".format(*r))

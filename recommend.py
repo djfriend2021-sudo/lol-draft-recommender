@@ -25,6 +25,23 @@ OFFROLE_SHARE = 0.2   # 챔피언 전체 판수 중 이 라인 비율이 이보�
 MIN_GAMES = 500       # 그 라인에서 이 판수 미만인 챔피언은 추천하지 않음 (model_config.json의 "min_games"로 변경)
 COUNTER_SHARE = 0.01  # '카운터 당하면' 계산에 쓰는 상대 후보: 그 라인 픽률 1% 이상인 챔피언
 TEAM_SAMPLES = 40     # 모르는 칸이 있을 때 팀 조합 점수를 평균 내는 표본 수
+MY_MIN_POINTS = 10000  # 이 숙련도 점수 이상이면 '내가 해 본 챔피언'
+# 비주류 라인 픽(라인 비율 OFFROLE_SHARE 미만) 처리. model_config.json의 "offrole_mode"로 변경:
+#   "hide" = 내가 해 본 챔피언(숙련도 MY_MIN_POINTS 이상)이 아니면 추천에서 숨김 (기본)
+#   "tag"  = 숨기지 않고 '장인 픽' 표시만
+# 12-03 점검: 미드 신지드·탑 조이 같은 비주류 픽의 높은 승률은 그 챔피언 장인들의 승률이라
+# 그 챔피언을 안 해 본 사람에게 추천하면 안 맞음.
+OFFROLE_MODE = "hide"
+
+
+def load_my_mastery(folder=HERE):
+    """내숙련도받기.bat으로 받아 둔 내 챔피언 숙련도 {챔피언: 점수}. 없으면 빈 dict."""
+    path = os.path.join(folder, "my_mastery.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return {int(c): int(v[0] if isinstance(v, list) else v) for c, v in json.load(f).get("champs", {}).items()}
+    except (OSError, ValueError, AttributeError):
+        return {}
 
 
 def sigmoid(x):
@@ -48,13 +65,17 @@ class Model:
         self.role_total = {r: sum(d.values()) for r, d in self.games.items()}
         self.names = {int(k): v for k, v in m["names"].items()}
         self.min_games = MIN_GAMES
+        self.offrole_mode = OFFROLE_MODE
         cfg_path = os.path.join(os.path.dirname(path), "model_config.json")
         if os.path.exists(cfg_path):
             try:
                 with open(cfg_path, encoding="utf-8") as f:
-                    self.min_games = int(json.load(f).get("min_games", MIN_GAMES))
+                    cfg = json.load(f)
+                self.min_games = int(cfg.get("min_games", MIN_GAMES))
+                self.offrole_mode = str(cfg.get("offrole_mode", OFFROLE_MODE))
             except (ValueError, OSError):
                 pass
+        self.my_mastery = load_my_mastery(os.path.dirname(path))
         self.team = m.get("team")
         if self.team:
             t = self.team
@@ -322,6 +343,16 @@ class Model:
         tot = sum(p for _, p in out)
         return [(t, p / tot) for t, p in out]
 
+    def is_rare(self, row):
+        return row.get("share", 1.0) < OFFROLE_SHARE
+
+    def keep(self, row, mastery=None):
+        """추천 목록에 보일지: 비주류 라인 픽은 내가 해 본 챔피언일 때만 (offrole_mode가 hide일 때)."""
+        if self.offrole_mode != "hide" or not self.is_rare(row):
+            return True
+        mastery = self.my_mastery if mastery is None else mastery
+        return mastery.get(row["champ"], 0) >= MY_MIN_POINTS
+
     def ban_suggestions(self, my_role, taken, top=5):
         """밴 추천: 상대가 고를 확률(라인별 픽률) × 그 라인에서의 강함이 큰 챔피언. [(챔피언, 라인, 강함 %p, 위협 점수)]"""
         best = {}
@@ -411,7 +442,10 @@ def main():
     m = Model(path)
     print(f"=== 롤 밴픽 추천 === (학습 경기 {m.meta['matches']:,}판, 패치 {', '.join(m.meta['patches'])}, "
           f"그 라인 {m.min_games:,}판 이상인 챔피언만 추천)")
-    print("챔피언 이름은 띄어쓰기 없이 입력하세요 (예: 리신, 미스포츈). 앞 글자만 써도 돼요.\n")
+    print("챔피언 이름은 띄어쓰기 없이 입력하세요 (예: 리신, 미스포츈). 앞 글자만 써도 돼요.")
+    print(f"내 숙련도: {len(m.my_mastery)}개 챔피언 정보 있음" if m.my_mastery
+          else "내 숙련도: 없음 (내숙련도받기.bat을 실행하면 내가 해 본 챔피언을 표시해요)")
+    print()
     while True:
         while True:
             role_txt = ask("내 라인? (탑/정글/미드/원딜/서폿): ")
@@ -446,14 +480,32 @@ def main():
         enemies = m.assign_roles(enemy_ids, [None] * 5)
         if enemy_ids:
             print("  상대 라인 추정: " + ", ".join(f"{ROLE_KO[r]} {m.names[c]}" for r, c in enumerate(enemies) if c))
-        rows = m.recommend(my_role, allies, enemies, bans)
+        allrows = m.recommend(my_role, allies, enemies, bans, top=None)
+        rows, hidden = [], 0
+        for r in allrows:                       # 위에서부터 10개 채우는 동안 숨긴 비주류 픽 수도 셈
+            if len(rows) >= 10:
+                break
+            if m.keep(r):
+                rows.append(r)
+            else:
+                hidden += 1
         print(f"\n[{ROLE_KO[my_role]} 추천]  예상 승률 = 지금 조합 기준 / 카운터 당하면 = 상대가 남은 픽으로 이 챔피언 카운터를 골랐을 때")
         print(f"{'순위':>3}  {'챔피언':<10} {'예상 승률':>8} {'카운터 당하면':>12}   {'데이터':>7}   기여(챔피언/시너지/상성/조합 %p)")
         for i, r in enumerate(rows, 1):
             wb = f" ({m.names[r['worst_by'][1]]})" if r["worst_by"] else ""
             p = r["parts"]
+            tags = []
+            if m.is_rare(r):
+                tags.append(f"장인 픽(이 라인 {r['share'] * 100:.0f}%)")
+            pts = m.my_mastery.get(r["champ"], 0)
+            if pts:
+                tags.append(f"내 숙련 {pts / 10000:.1f}만" if pts >= 10000 else f"내 숙련 {pts:,}")
             print(f"{i:>3}  {m.names[r['champ']]:<10} {r['win'] * 100:>7.1f}% {r['worst'] * 100:>8.1f}%{wb:<10} "
-                  f"{r['games']:>6,}판   {p[0]:+.1f} / {p[1]:+.1f} / {p[2]:+.1f} / {p[3]:+.1f}")
+                  f"{r['games']:>6,}판   {p[0]:+.1f} / {p[1]:+.1f} / {p[2]:+.1f} / {p[3]:+.1f}"
+                  + (f"   [{', '.join(tags)}]" if tags else ""))
+        if hidden:
+            print(f"  (비주류 라인 픽 {hidden}개는 숨겼어요: 그 챔피언 장인들의 승률이라서. 해 본 챔피언이면 보여요."
+                  + ("" if m.my_mastery else " 내숙련도받기.bat을 한 번 실행하면 내 챔피언을 알 수 있어요.") + ")")
         if rows:
             best = list(allies)
             best[my_role] = rows[0]["champ"]
