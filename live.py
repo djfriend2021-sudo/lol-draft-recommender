@@ -19,7 +19,7 @@ import threading
 import time
 import urllib.request
 
-from recommend import HERE, ROLE_KO, ROLE_ALIASES, EMPTY, Model, norm
+from recommend import HERE, ROLE_KO, ROLE_ALIASES, EMPTY, Model, norm, rec_score
 
 POSITION = {"top": 0, "jungle": 1, "middle": 2, "bottom": 3, "utility": 4}
 LOCKFILES = [rf"{d}:\{base}\League of Legends\lockfile"
@@ -511,18 +511,17 @@ def run_gui(m, demo):
 
     mine_btn.bind("<Button-1>", toggle_mine)
 
-    # 정렬: 승률순(챔피언 강함 포함) / 조합순(이 판 조합에 얼마나 맞는지만)
-    fit_var = tk.BooleanVar(value=False)
+    # 정렬: 추천순(승률 + 조합, 기본) → 승률순(챔피언 강함 포함) → 조합순(이 판 조합에 얼마나 맞는지만)
+    SORTS = ["추천순", "승률순", "조합순"]
+    sort_var = tk.StringVar(value=SORTS[0])
     fit_btn = tk.Label(rh, font=F(8, True), padx=8, pady=3, cursor="hand2")
     fit_btn.pack(side="right", padx=(0, 6))
 
     def paint_fit():
-        on = fit_var.get()
-        fit_btn.configure(text="정렬: 조합순" if on else "정렬: 승률순", bg=BLUE if on else PANEL2,
-                          fg="#06121f" if on else SUB)
+        fit_btn.configure(text=f"정렬: {sort_var.get()}", bg=BLUE, fg="#06121f")
 
     def toggle_fit(_=None):
-        fit_var.set(not fit_var.get())
+        sort_var.set(SORTS[(SORTS.index(sort_var.get()) + 1) % len(SORTS)])
         paint_fit()
         state["key"] = None                     # 다시 계산
 
@@ -780,7 +779,11 @@ def run_gui(m, demo):
             avg_fit = sum(a["fit"] for a in agg.values()) / len(agg)
             for a in agg.values():
                 a["fit_pp"] = round(25 * (a["fit"] - avg_fit), 1)
-        rows = sorted(agg.values(), key=(lambda x: -x["fit"]) if fit_var.get() else (lambda x: -x["win"]))
+            for a in agg.values():
+                a["score"] = rec_score(a["win"], a["fit"])
+        sort_name = sort_var.get()
+        sort_key = {"추천순": "score", "승률순": "win", "조합순": "fit"}[sort_name]
+        rows = sorted(agg.values(), key=lambda x: -x[sort_key])
         for r in rows:
             r["parts"] = [round(x, 1) for x in r["parts"]]
             r["no_open"] = not open_enemy
@@ -808,8 +811,8 @@ def run_gui(m, demo):
         known = sum(1 for c in list(allies) + [my_champ] if c) + len([c for c in enemy_ids if c])
         parts = [f"지금 조합 기준 ({known}/10명 확정, 나머지는 픽률 평균)"]
         parts.append({0: "블루 진영", 1: "레드 진영"}.get(side, "진영 모름"))
-        if fit_var.get():
-            parts.append("조합순 정렬 (챔피언 자체 강함 제외)")
+        parts.append({"추천순": "추천순 (승률 + 조합)", "승률순": "승률순",
+                      "조합순": "조합순 (챔피언 자체 강함 제외)"}[sort_name])
         if rows and not my_champ:
             parts.append(f"1순위 {m.names.get(rows[0]['champ'], '')} 고르면 {rows[0]['win'] * 100:.1f}%")
         if rows and my_champ and rows[0]["champ"] != my_champ:
@@ -903,7 +906,7 @@ def run_gui(m, demo):
                     free = [r for r in range(5) if allies[r] is None and r != my_role]
                     if free:
                         allies[max(free, key=lambda r: m.games.get(r, {}).get(c, 0))] = c
-                ally_var.set(" ".join(m.names[c].replace(" ", "") if c else "-" for c in allies))
+                ally_var.set(" ".join(m.names.get(c, str(c)).replace(" ", "") if c else "-" for c in allies))
                 enemy_var.set(names(enemy_ids))
                 ban_var.set(names(bans))
                 key = ("auto", my_role, tuple(allies), tuple(enemy_ids), tuple(bans), my_champ, my_side(s))
@@ -950,7 +953,7 @@ def run_console(m, demo):
         if key != prev:
             prev = key
             enemies = m.assign_roles(enemy_ids[:5], [None] * 5)
-            rows = [r for r in m.recommend(my_role, allies, enemies, bans, top=None) if m.keep(r)][:10]
+            rows = [r for r in m.recommend(my_role, allies, enemies, bans, top=None, sort="score") if m.keep(r)][:10]
             print(f"\n[{ROLE_KO[my_role]} 추천] 상대: {', '.join(m.names[c] for c in enemy_ids) or '없음'}")
             for r in fmt_rows(m, rows):
                 print("  {:>2}  {:<10} {:>7} {:<18} {:>7}판  {}".format(*r))

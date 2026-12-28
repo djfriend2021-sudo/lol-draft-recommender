@@ -25,13 +25,20 @@ OFFROLE_SHARE = 0.2   # 챔피언 전체 판수 중 이 라인 비율이 이보�
 MIN_GAMES = 500       # 그 라인에서 이 판수 미만인 챔피언은 추천하지 않음 (model_config.json의 "min_games"로 변경)
 COUNTER_SHARE = 0.01  # '카운터 당하면' 계산에 쓰는 상대 후보: 그 라인 픽률 1% 이상인 챔피언
 TEAM_SAMPLES = 40     # 모르는 칸이 있을 때 팀 조합 점수를 평균 내는 표본 수
-MY_MIN_POINTS = 10000  # 이 숙련도 점수 이상이면 '내가 해 본 챔피언'
+MY_MIN_POINTS = 100000  # 비주류 라인 픽을 추천에 보일 내 숙련도 기준 (12-28 분석: 10만 점부터 모델 예상보다 승률이 높음, 그 아래는 낮음)
 # 비주류 라인 픽(라인 비율 OFFROLE_SHARE 미만) 처리. model_config.json의 "offrole_mode"로 변경:
 #   "hide" = 내가 해 본 챔피언(숙련도 MY_MIN_POINTS 이상)이 아니면 추천에서 숨김 (기본)
 #   "tag"  = 숨기지 않고 '장인 픽' 표시만
 # 12-03 점검: 미드 신지드·탑 조이 같은 비주류 픽의 높은 승률은 그 챔피언 장인들의 승률이라
 # 그 챔피언을 안 해 본 사람에게 추천하면 안 맞음.
 OFFROLE_MODE = "hide"
+FIT_WEIGHT = 1.0      # 추천순 점수 = 예상 승률(로짓) + FIT_WEIGHT × 조합 적합도(로짓). 0이면 승률순과 같음
+
+
+def rec_score(win, fit):
+    """추천순 점수: 승률이 높으면서 이 판 조합(상성·듀오·팀 균형)에도 맞는 챔피언이 위로."""
+    p = min(max(win, 1e-6), 1 - 1e-6)
+    return math.log(p / (1 - p)) + FIT_WEIGHT * fit
 
 
 def load_my_mastery(folder=HERE):
@@ -369,7 +376,7 @@ class Model:
                     best[c] = (c, r, round(25 * w, 1), score)
         return sorted(best.values(), key=lambda x: -x[3])[:top]
 
-    def recommend(self, my_role, allies, enemies, bans=(), top=10):
+    def recommend(self, my_role, allies, enemies, bans=(), top=10, sort="win"):
         taken = {c for c in list(allies) + list(enemies) + list(bans) if c is not None}
         cands = {c: n for c, n in self.games.get(my_role, {}).items()
                  if c not in taken and n >= self.min_games}
@@ -404,7 +411,9 @@ class Model:
             avg_team = sum(r["team"] for r in rows) / len(rows)
             for r in rows:
                 r["parts"].append(round(25 * (r["team"] - avg_team), 1))  # 다른 후보 평균 대비 조합 기여
-        rows.sort(key=lambda x: -x["win"])
+        for r in rows:
+            r["score"] = rec_score(r["win"], r["fit"])
+        rows.sort(key=lambda x: -x[sort])
         return rows if top is None else rows[:top]
 
 
@@ -480,7 +489,7 @@ def main():
         enemies = m.assign_roles(enemy_ids, [None] * 5)
         if enemy_ids:
             print("  상대 라인 추정: " + ", ".join(f"{ROLE_KO[r]} {m.names[c]}" for r, c in enumerate(enemies) if c))
-        allrows = m.recommend(my_role, allies, enemies, bans, top=None)
+        allrows = m.recommend(my_role, allies, enemies, bans, top=None, sort="score")
         rows, hidden = [], 0
         for r in allrows:                       # 위에서부터 10개 채우는 동안 숨긴 비주류 픽 수도 셈
             if len(rows) >= 10:
@@ -489,7 +498,7 @@ def main():
                 rows.append(r)
             else:
                 hidden += 1
-        print(f"\n[{ROLE_KO[my_role]} 추천]  예상 승률 = 지금 조합 기준 / 카운터 당하면 = 상대가 남은 픽으로 이 챔피언 카운터를 골랐을 때")
+        print(f"\n[{ROLE_KO[my_role]} 추천]  승률과 조합을 함께 본 순서 / 예상 승률 = 지금 조합 기준 / 카운터 당하면 = 상대가 남은 픽으로 이 챔피언 카운터를 골랐을 때")
         print(f"{'순위':>3}  {'챔피언':<10} {'예상 승률':>8} {'카운터 당하면':>12}   {'데이터':>7}   기여(챔피언/시너지/상성/조합 %p)")
         for i, r in enumerate(rows, 1):
             wb = f" ({m.names[r['worst_by'][1]]})" if r["worst_by"] else ""
